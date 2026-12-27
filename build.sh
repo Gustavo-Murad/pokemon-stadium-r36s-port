@@ -23,7 +23,7 @@ while (($#)); do
     --roms) ROMS="${2:?--roms pede uma pasta}"; shift ;;
     --work) WORK="${2:?--work pede uma pasta}"; shift ;;
     --jobs) JOBS="${2:?--jobs pede um número}"; shift ;;
-    -h|--help) sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '3,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) fail "opção desconhecida: $1" ;;
   esac; shift
 done
