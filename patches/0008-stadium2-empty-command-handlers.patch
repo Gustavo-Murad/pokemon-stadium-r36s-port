@@ -1,0 +1,16 @@
+diff --git a/games/kyujo2/tools/recompile-us.py b/games/kyujo2/tools/recompile-us.py
+index b62a442..c1e9c9b 100644
+--- a/games/kyujo2/tools/recompile-us.py
++++ b/games/kyujo2/tools/recompile-us.py
+@@ -148,7 +148,10 @@ if region == "us":
+ # Code labels that the decomp calls data (glabel D_...) but other fragments use as function pointers: the tails of
+ # their enclosing routines. Lab Pokemon viewing calls D_88000E4C.
+ for address, name, size in (("81700DA0", "fragment18", 0x10), ("84162A30", "fragment79", 0x10), ("867068E4", "fragment55", 0x8),
+-                            ("86B0B600", "fragment61", 0x8), ("87E03018", "fragment63", 0x8), ("88000E4C", "fragment29", 0x8)):
++                            ("86B0B600", "fragment61", 0x8), ("87E03018", "fragment63", 0x8), ("88000E4C", "fragment29", 0x8),
++                            # empty command handlers reached only through tables (battle command tables of fragment 79)
++                            ("84129C84", "fragment79", 0x8), ("8412DE90", "fragment79", 0x8), ("8412E944", "fragment79", 0x8),
++                            ("8290A2F4", "fragment67", 0x8)):
+     if region == "us":
+         manual.append(f'    {{ name = "func_{address}", section = ".{name}", vram = 0x{address}, size = {size:#x} }},')
+ (directory / "fragments.txt").write_text("".join(f'.{s["name"]}\n' for s in fragments) + "".join(f".{n}\n" for n in extra_names))

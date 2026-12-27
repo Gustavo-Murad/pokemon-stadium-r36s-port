@@ -1,0 +1,36 @@
+--- a/ultramodern/src/events.cpp
++++ b/ultramodern/src/events.cpp
+@@ -199,6 +199,9 @@
+ 
+ void set_dummy_vi(bool odd);
+ 
++static std::atomic_bool screen_update_pending{false};
++std::atomic<unsigned long long> screen_updates_skipped{0};
++
+ void vi_thread_func() {
+     ultramodern::set_native_thread_name("VI Thread");
+     // This thread should be prioritized over every other thread in the application, as it's what allows
+@@ -244,7 +247,14 @@
+ 
+         // Queue a screen update for the graphics thread with the current VI register state.
+         // Doing this before the VI update is equivalent to updating the screen after the previous frame's scanout finished.
+-        events_context.action_queue.enqueue(ScreenUpdateAction{ events_context.vi.regs });
++        // Port R36H: a slow graphics thread (vi_scanout on a Cortex-A35) cannot show 60 pictures a second; queueing one
++        // per VI anyway grows the action queue without end and the display lists wait behind it (the game looks
++        // frozen). Queue a screen update only when the previous one was taken.
++        if (!screen_update_pending.exchange(true)) {
++            events_context.action_queue.enqueue(ScreenUpdateAction{ events_context.vi.regs });
++        } else {
++            screen_updates_skipped.fetch_add(1);
++        }
+ 
+         // Update VI registers and swap VI modes.
+         events_context.vi.update_vi();
+@@ -400,6 +410,7 @@
+                 // printf("Renderer ProcessDList time: %d us\n", static_cast<u32>(std::chrono::duration_cast<std::chrono::microseconds>(renderer_end - renderer_start).count()));
+             }
+             else if (const auto* screen_update_action = std::get_if<ScreenUpdateAction>(&action)) {
++                screen_update_pending.store(false);
+                 events_context.vi.update_screen_regs = screen_update_action->regs;
+                 renderer_context->update_screen();
+                 display_refresh_rate = renderer_context->get_display_framerate();

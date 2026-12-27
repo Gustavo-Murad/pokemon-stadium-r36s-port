@@ -1,0 +1,186 @@
+diff --git a/games/Kyujo/src/render/f3dex2.c b/games/Kyujo/src/render/f3dex2.c
+index 217e098..d22ab78 100644
+--- a/games/Kyujo/src/render/f3dex2.c
++++ b/games/Kyujo/src/render/f3dex2.c
+@@ -474,9 +474,7 @@ static struct { uint32_t pc, w0, w1; } sRing[24];
+ static uint32_t sRingN;
+ static int ring_on(void)
+ {
+-    static int v = -1;
+-    if (v < 0) v = getenv("KYUJO_GFX_BAD_CONTEXT") != NULL;
+-    return v;
++    return 1;                                 /* always kept: dl_abort prints it (three stores per command) */
+ }
+ static void ring_dump(void)
+ {
+@@ -511,6 +509,25 @@ typedef struct GfxCtx {
+ } GfxCtx;
+ static GfxCtx sCtx;
+ 
++/* A display list that cannot be right (nested too deeply, endless, outside the program): the memory it was in was probably given to something
++ * else while it was being read. The console would show one bad picture and go on, so the rest of the list is dropped, not the game. The
++ * context goes to the log. The full sync is given here because the scheduler waits for it for ever otherwise. */
++static void dl_abort(const char *why, uint32_t pc, const uint32_t *stack, int depth)
++{
++    static int reported;
++    int k;
++    if (reported < 6) {
++        reported++;
++        fprintf(stderr, "kyujo: gfx: BAD DISPLAY LIST, rest of the frame dropped: %s; task %u, command %u, pc %08X\n    stack:", why, sTaskNo, S.n_cmds, pc);
++        for (k = 0; k < depth; k++) fprintf(stderr, " %08X", stack[k]);
++        fprintf(stderr, "\n    segments:");
++        for (k = 0; k < 16; k++) fprintf(stderr, " %d=%06X", k, (unsigned)S.seg[k]);
++        fprintf(stderr, "\n");
++        ring_dump();
++    }
++    rdp_command(0xE9000000u, 0);
++}
++
+ void gfx_task_begin(uint32_t start)
+ {
+     sCtx.depth = 0;
+@@ -537,14 +554,14 @@ int gfx_task_run(uint32_t budget, const volatile int *yield_req, uint32_t *syncs
+         if (budget && done_here >= budget) goto paused;
+         done_here++;
+         c = mem(pc, 8);
+-        if (!c) break;
++        if (!c) { dl_abort("address outside the program", pc, stack, depth); goto done; }
+         w0 = be32(c); w1 = be32(c + 4);
+         op = w0 >> 24;
+         pc += 8;
+         S.n_cmds++;
+         if (trace_limit() >= 1000) fprintf(stderr, "gfx: [%05X] %08X %08X\n", pc - 8, w0, w1);
+         if (ring_on()) { sRing[sRingN % 24].pc = pc - 8; sRing[sRingN % 24].w0 = w0; sRing[sRingN % 24].w1 = w1; sRingN++; }
+-        if (++steps > 8000000u) host_fatal("display list: more than 8,000,000 commands in one task (a loop?)");
++        if (++steps > 8000000u) { dl_abort("more than 8,000,000 commands (a loop?)", pc, stack, depth); goto done; }
+ 
+         switch (op) {
+         case G_NOOP: case G_SPNOOP: case G_DMA_IO: case 0xD3: case 0xD4: case 0xD5:
+@@ -556,7 +573,7 @@ int gfx_task_run(uint32_t budget, const volatile int *yield_req, uint32_t *syncs
+         case G_DL: {
+             uint32_t target = resolve(w1);
+             if (((w0 >> 16) & 0xFF) == 0) {                        /* G_DL_PUSH: call */
+-                if (depth >= 18) host_fatal("display list: call stack deeper than 18");
++                if (depth >= 18) { dl_abort("call stack deeper than 18", pc, stack, depth); goto done; }
+                 stack[depth++] = pc;
+             }
+             pc = target;
+diff --git a/games/Kyujo0/port/patches/0041-bigger-display-lists.patch b/games/Kyujo0/port/patches/0041-bigger-display-lists.patch
+new file mode 100644
+index 0000000..e477a44
+--- /dev/null
++++ b/games/Kyujo0/port/patches/0041-bigger-display-lists.patch
+@@ -0,0 +1,27 @@
++Port patch 0041 - larger per-frame display list buffers
++Why: the winner's screen at the end of a Free Battle draws the whole winning team; with some teams (seen with the rental team Articuno, Zapdos, Moltres, Dragonite, Aerodactyl, Gyarados) the commands and the matrices of one frame do not fit in the buffer. The commands grow upwards over the matrices and small lists allocated from the top, nothing checks for it, and the list then calls itself: the port stopped with "display list: call stack deeper than 18".
++How: Gfx_InitDisplayListBuffers still takes its two blocks from the pool (same layout), but the lists are built in two static 256 KB buffers of the program.
++
++--- a/src/gfx_buffer.c
+++++ b/src/gfx_buffer.c
++@@ -20,19 sha256=ec876d797713b86587ee814a5b4d1ce09453c053530fa4fa1d04fbfe5b61982f @@
++=3
+++/* PORT (patch 0041): the frame's display list is built in these larger buffers instead of the ones the game takes from its pool (64 or 128 KB).
+++ * The pool blocks are still allocated and freed, so the pool's layout does not change. */
+++#define PORT_DL_BYTES 0x40000
+++static u64 sPortDisplayLists[2][PORT_DL_BYTES / sizeof(u64)];
+++static u32* sPortPoolBuffers[2];
+++
++=6
+++    sPortPoolBuffers[0] = D_800AA158.buffers[0];
+++    sPortPoolBuffers[1] = D_800AA158.buffers[1];
+++    if (buffer_size < PORT_DL_BYTES) {
+++        D_800AA158.bufferSize = PORT_DL_BYTES;
+++        D_800AA158.buffers[0] = (u32*)sPortDisplayLists[0];
+++        D_800AA158.buffers[1] = (u32*)sPortDisplayLists[1];
+++    }
++=5
++-2
+++    MainPool_TryFree(sPortPoolBuffers[1]); // PORT (patch 0041)
+++    MainPool_TryFree(sPortPoolBuffers[0]); // PORT (patch 0041)
++=3
+diff --git a/games/Kyujo0/src/render/f3dex2.c b/games/Kyujo0/src/render/f3dex2.c
+index 9d57b59..05fbb06 100644
+--- a/games/Kyujo0/src/render/f3dex2.c
++++ b/games/Kyujo0/src/render/f3dex2.c
+@@ -477,9 +477,7 @@ static struct { uint32_t pc, w0, w1; } sRing[24];
+ static uint32_t sRingN;
+ static int ring_on(void)
+ {
+-    static int v = -1;
+-    if (v < 0) v = getenv("KYUJO_GFX_BAD_CONTEXT") != NULL;
+-    return v;
++    return 1;                                 /* always kept: dl_abort prints it (three stores per command) */
+ }
+ static void ring_dump(void)
+ {
+@@ -514,6 +512,44 @@ typedef struct GfxCtx {
+ } GfxCtx;
+ static GfxCtx sCtx;
+ 
++static void dl_dump(const char *what, uint32_t from, uint32_t to)
++{
++    uint32_t a;
++    fprintf(stderr, "    %s:\n", what);
++    for (a = from & ~7u; a < to; a += 8) {
++        const uint8_t *c = mem(a, 8);
++        if (c) fprintf(stderr, "    dl %08X: %08X %08X\n", a, be32(c), be32(c + 4));
++    }
++}
++
++/* A display list that cannot be right (nested too deeply, endless, outside the program): the memory it was in was probably given to something
++ * else while it was being read. The console would show one bad picture and go on, so the rest of the list is dropped, not the game. The
++ * context goes to the log. The full sync is given here because the scheduler waits for it for ever otherwise. */
++static void dl_abort(const char *why, uint32_t pc, const uint32_t *stack, int depth)
++{
++    static int reported;
++    int k;
++    if (reported < 6) {
++        reported++;
++        fprintf(stderr, "kyujo0: gfx: BAD DISPLAY LIST, rest of the frame dropped: %s; task %u, command %u, pc %08X\n    stack:", why, sTaskNo, S.n_cmds, pc);
++        for (k = 0; k < depth; k++) fprintf(stderr, " %08X", stack[k]);
++        fprintf(stderr, "\n    segments:");
++        for (k = 0; k < 16; k++) fprintf(stderr, " %d=%06X", k, (unsigned)S.seg[k]);
++        fprintf(stderr, "\n");
++        ring_dump();
++        for (k = 0; k < depth && k < 18; k++) {
++            const uint8_t *c;
++            uint32_t t;
++            if (k && stack[k] == stack[k - 1]) continue;
++            dl_dump("around the call", stack[k] - 0x200, stack[k] + 0x40);
++            c = mem(stack[k] - 8, 8);
++            t = c ? resolve(be32(c + 4)) : 0;
++            dl_dump("its target", t, t + 0x100);
++        }
++    }
++    rdp_command(0xE9000000u, 0);
++}
++
+ void gfx_task_begin(uint32_t start)
+ {
+     sCtx.depth = 0;
+@@ -540,14 +576,14 @@ int gfx_task_run(uint32_t budget, const volatile int *yield_req, uint32_t *syncs
+         if (budget && done_here >= budget) goto paused;
+         done_here++;
+         c = mem(pc, 8);
+-        if (!c) break;
++        if (!c) { dl_abort("address outside the program", pc, stack, depth); goto done; }
+         w0 = be32(c); w1 = be32(c + 4);
+         op = w0 >> 24;
+         pc += 8;
+         S.n_cmds++;
+         if (trace_limit() >= 1000) fprintf(stderr, "gfx: [%05X] %08X %08X\n", pc - 8, w0, w1);
+         if (ring_on()) { sRing[sRingN % 24].pc = pc - 8; sRing[sRingN % 24].w0 = w0; sRing[sRingN % 24].w1 = w1; sRingN++; }
+-        if (++steps > 8000000u) host_fatal("display list: more than 8,000,000 commands in one task (a loop?)");
++        if (++steps > 8000000u) { dl_abort("more than 8,000,000 commands (a loop?)", pc, stack, depth); goto done; }
+ 
+         switch (op) {
+         case G_NOOP: case G_SPNOOP: case G_DMA_IO: case 0xD3: case 0xD4: case 0xD5:
+@@ -559,7 +595,7 @@ int gfx_task_run(uint32_t budget, const volatile int *yield_req, uint32_t *syncs
+         case G_DL: {
+             uint32_t target = resolve(w1);
+             if (((w0 >> 16) & 0xFF) == 0) {                        /* G_DL_PUSH: call */
+-                if (depth >= 18) host_fatal("display list: call stack deeper than 18");
++                if (depth >= 18) { dl_abort("call stack deeper than 18", pc, stack, depth); goto done; }
+                 stack[depth++] = pc;
+             }
+             pc = target;

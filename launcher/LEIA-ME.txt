@@ -1,0 +1,18 @@
+Pokémon Stadium Trilogy (Stadium 0, Stadium 1 e Stadium 2)
+
+INSTALAR
+1. Copie "Pokemon Stadium Trilogy.sh" e a pasta "pokestadium" para a pasta ports do cartão (/roms/ports ou /roms2/ports).
+2. No console, atualize a lista de jogos e abra Ports > Pokemon Stadium Trilogy.
+Já tem o port instalado? Copie por cima: saves e configurações não são trocados. Não apague a pasta antiga, os saves ficam nela.
+
+USAR
+- Select + Start: fecha o jogo.   Select: menu do port.
+- Botões C do Nintendo 64: analógico direito.
+- GB Tower: menu com o analógico direito para cima.
+- Cartuchos (Transfer Pak): botão X na tela inicial.
+
+SAVES
+- Cartuchos: pasta roms, arquivos .sav.   Stadium: pasta saves.
+Deu problema? O registro fica em pokestadium/log.txt.
+
+USO PESSOAL: esta pasta contém jogos e código gerado a partir deles. Não publicar nem repassar.

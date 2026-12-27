@@ -1,0 +1,186 @@
+diff --git a/games/Kyujo0/src/platform/host_perf.c b/games/Kyujo0/src/platform/host_perf.c
+index 74b007d..8071e35 100644
+--- a/games/Kyujo0/src/platform/host_perf.c
++++ b/games/Kyujo0/src/platform/host_perf.c
+@@ -75,7 +75,7 @@ void host_perf_add(int kind, unsigned long long ns)
+     if (sPeriodStart == 0) sPeriodStart = now;
+     if (now - sPeriodStart >= PERF_PERIOD_NS) {
+         double secs = (double)(now - sPeriodStart) / 1e9;
+-        static const char *const name[PERF_KINDS] = { "fields", "gfx", "picture", "audio", "mips", "jpeg", "audio-gap", "gfx-wait", "mips-yield", "mips-native", "mips-kbranch" };
++        static const char *const name[PERF_KINDS] = { "fields", "gfx", "picture", "audio", "mips", "jpeg", "audio-gap", "gfx-wait", "mips-yield", "mips-native", "mips-kbranch", "rsp-wait" };   /* port: s0_espera */
+         char line[720];
+         size_t n = 0;
+         int k;
+diff --git a/games/Kyujo0/src/platform/host_sched.c b/games/Kyujo0/src/platform/host_sched.c
+index 9f719cb..2b7adab 100644
+--- a/games/Kyujo0/src/platform/host_sched.c
++++ b/games/Kyujo0/src/platform/host_sched.c
+@@ -540,7 +540,20 @@ static void rsp_job(void *unused)
+ }
+ void host_rsp_run_async(void) { host_job2_start(rsp_job, NULL); }
+ int host_rsp_async_running(void) { return host_job2_running(); }
+-void host_rsp_async_wait(void) { host_job2_wait(); }
++void host_rsp_async_wait(void)      /* port: s0_espera - timed */
++{
++    unsigned long long t0;
++    if (!host_job2_running()) return;
++    t0 = host_now_ns();
++    host_job2_wait();
++    host_perf_add(PERF_RSPWAIT, host_now_ns() - t0);
++}
++int host_rsp_settle_all(void)
++{
++    static int v = -1;
++    if (v < 0) { const char *e = getenv("KYUJO_RSP_SETTLE_ALL"); v = e && e[0] == '1'; }
++    return v;
++}
+ unsigned int host_rsp_async_result(void) { return sRspSteps; }
+ unsigned long long host_rsp_async_ns(void) { return sRspNs; }   /* (by value: game code cannot read a host-written 64-bit variable through a pointer, platform.h byte-order rule) */
+ 
+diff --git a/games/Kyujo0/src/platform/platform.h b/games/Kyujo0/src/platform/platform.h
+index 059459f..0cb3f59 100644
+--- a/games/Kyujo0/src/platform/platform.h
++++ b/games/Kyujo0/src/platform/platform.h
+@@ -90,7 +90,8 @@ unsigned long long host_wall_ns(void);                 /* the plain monotonic cl
+ /* ---- speed monitor (src/platform/host_perf.c) -------------------------------------------------------------------------------
+  * host_perf_add(kind, ns) reports that `ns` nanoseconds of wall-clock time went into one piece of work of that kind; every 5 seconds a
+  * summary line is logged. PERF_FIELDS is counted (one call per video retrace the game handles), the others are timed. */
+-enum { PERF_FIELDS = 0, PERF_GFX, PERF_PICTURE, PERF_AUDIO, PERF_MIPS, PERF_JPEG, PERF_AIGAP, PERF_GFXWAIT, PERF_MIPSYIELD, PERF_MIPSNATIVE, PERF_MIPSKINSTR, PERF_KINDS };
++enum { PERF_FIELDS = 0, PERF_GFX, PERF_PICTURE, PERF_AUDIO, PERF_MIPS, PERF_JPEG, PERF_AIGAP, PERF_GFXWAIT, PERF_MIPSYIELD, PERF_MIPSNATIVE, PERF_MIPSKINSTR, PERF_RSPWAIT, PERF_KINDS };   /* PERF_RSPWAIT (port: s0_espera): the game stood still for the RSP worker */
++int host_rsp_settle_all(void);             /* KYUJO_RSP_SETTLE_ALL=1: wait for the RSP at every event, as before (to compare) */
+ /* PERF_GFXWAIT: one call per time the game had to stand still for the running graphics task (a picture shown from the buffer it draws into, or
+  * pool memory freed while the task runs - patch 0025); `ns` = how long. */
+ /* PERF_MIPSYIELD / PERF_MIPSNATIVE / PERF_MIPSKINSTR: per outermost interpreter call: the time the interpreted code spent switched out at a preemption poll, the time inside native
+@@ -296,6 +297,7 @@ void HostHwGfxPump(unsigned int budget);
+ void HostHwRspPump(void);
+ int HostHwRspBusy(void);
+ void HostHwRspSettle(void);
++void HostHwRspSettleSound(void);             /* port: s0_espera */
+ void HostTraceEv(const char *tag, unsigned v);                      /* waits for the audio run on the worker to end and reports its end (SP interrupt) now */
+ unsigned HostHwRspJobSeq(void);                  /* trace (hw_ai.c): audio microcode runs started, collected, and how long ago the last one started / ended */
+ unsigned HostHwRspJobsDone(void);
+diff --git a/games/Kyujo0/src/render/vi_out.c b/games/Kyujo0/src/render/vi_out.c
+index 0672fa7..1eb206d 100644
+--- a/games/Kyujo0/src/render/vi_out.c
++++ b/games/Kyujo0/src/render/vi_out.c
+@@ -14,6 +14,9 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ 
++#if defined(__ARM_NEON) && defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ #include "gfx.h"
+ #include "rdram.h"
+ #ifdef RDP_GPU
+@@ -66,7 +69,33 @@ int vi_scanout(const ViRegs *r, uint8_t *rgb, unsigned max_w, unsigned max_h, un
+ #endif
+     for (y = 0; y < h; y++) {
+         int sy = (int)y + (int)(yo >> 10) - dy;     /* the output has one pixel per SOURCE pixel (w, h above already include the scale); the offset is a sub-pixel start */
+-        for (x = 0; x < w; x++) {
++        x = 0;
++        {   /* port: s0_espera - a 16-bit row that lies in game memory as a whole is converted in one go (same result as the loop below) */
++            uint32_t ra = r->origin + (uint32_t)(sy * (int)stride + (int)(xo >> 10)) * 2u;
++            uint32_t rp = ((ra >> 29) == 4 || (ra >> 29) == 5) ? (ra & 0x1FFFFFFFu) : ra;
++            if (bpp == 2 && ra <= 0xFFFFFFFFu - w * 2u && (ra >> 29) == ((ra + w * 2u) >> 29) && (rp >= 0x400000u || w * 2u <= 0x400000u - rp) && host_game_range_ok(ra, w * 2u)) {
++                const uint8_t *s = RDRAM_PTR(ra);
++                uint8_t *o = rgb + (size_t)y * w * 3;
++#if defined(__ARM_NEON) && defined(__aarch64__)
++                for (; x + 8 <= w; x += 8) {
++                    uint16x8_t v = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(s + x * 2)));
++                    uint8x8x3_t c;
++                    c.val[0] = vand_u8(vshrn_n_u16(v, 8), vdup_n_u8(0xF8));
++                    c.val[1] = vand_u8(vshrn_n_u16(v, 3), vdup_n_u8(0xF8));
++                    c.val[2] = vand_u8(vmovn_u16(vshlq_n_u16(v, 2)), vdup_n_u8(0xF8));
++                    c.val[0] = vsra_n_u8(c.val[0], c.val[0], 5);
++                    c.val[1] = vsra_n_u8(c.val[1], c.val[1], 5);
++                    c.val[2] = vsra_n_u8(c.val[2], c.val[2], 5);
++                    vst3_u8(o + x * 3, c);
++                }
++#endif
++                for (; x < w; x++) {
++                    unsigned v = ((unsigned)s[x * 2] << 8) | s[x * 2 + 1], rr = (v >> 11) & 31, gg = (v >> 6) & 31, bb = (v >> 1) & 31;
++                    o[x * 3] = (uint8_t)((rr << 3) | (rr >> 2)); o[x * 3 + 1] = (uint8_t)((gg << 3) | (gg >> 2)); o[x * 3 + 2] = (uint8_t)((bb << 3) | (bb >> 2));
++                }
++            }
++        }
++        for (; x < w; x++) {
+             unsigned sx = x + (xo >> 10);
+             uint32_t off = (uint32_t)(sy * (int)stride + (int)sx) * bpp;     /* may wrap below the origin (row -1 of field 1): that is intended, the sum is formed modulo 2^32 */
+             uint32_t addr = r->origin + off;
+diff --git a/games/Kyujo0/src/ultra/hw_ai.c b/games/Kyujo0/src/ultra/hw_ai.c
+index c609768..e674aaf 100644
+--- a/games/Kyujo0/src/ultra/hw_ai.c
++++ b/games/Kyujo0/src/ultra/hw_ai.c
+@@ -158,7 +158,7 @@ static void start_buffer(AiBuffer b, unsigned long long at_ns)
+     /* The samples are taken now. If the game hands over a buffer while the audio microcode run that fills it is still on its worker thread (a run starts at the retrace, the
+      * hand-over follows at once; on the console the DMA reads the data up to a frame later), the run is waited for first: about a millisecond, and the buffer holds the new sound
+      * instead of the previous contents. */
+-    HostHwRspSettle();
++    HostHwRspSettleSound();      /* port: s0_espera */
+     if (host_audio_trace_enabled()) trace_buffer(b, at_ns);
+     if (sGapOpen) {                     /* the audio ran dry until now: report how long (speed monitor, src/platform/host_perf.c) */
+         host_perf_add(PERF_AIGAP, at_ns > sGapStartNs ? at_ns - sGapStartNs : 0);
+@@ -254,7 +254,7 @@ void HostAiWrite32(u32 reg, u32 v)
+             if (p && b.len <= AI_SNAP_MAX) {                /* a copy, taken as start_buffer() takes it (the audio microcode run that fills it is finished first) */
+                 unsigned char *d = sSnap[snapCount++ % AI_QUEUE];
+                 u32 k;
+-                HostHwRspSettle();
++                HostHwRspSettleSound();      /* port: s0_espera */
+                 for (k = 0; k < b.len; k++) d[k] = p[k];
+                 b.snap = d;
+             }
+diff --git a/games/Kyujo0/src/ultra/hw_sp.c b/games/Kyujo0/src/ultra/hw_sp.c
+index 2269e83..896e8bf 100644
+--- a/games/Kyujo0/src/ultra/hw_sp.c
++++ b/games/Kyujo0/src/ultra/hw_sp.c
+@@ -112,8 +112,10 @@ static void audio_collect(int wait)
+ /* The game side is about to touch SP registers or memory that the running microcode owns: let it finish first (the console would not allow it either). */
+ static void audio_settle(void) { if (sAudBusy) audio_collect(1); }
+ 
++static void HostHwRspNoteTask(u32 boot_size);
+ static void run_microcode(void)
+ {
++    HostHwRspNoteTask(((u32)sDmem[0xFCC] << 24) | ((u32)sDmem[0xFCD] << 16) | ((u32)sDmem[0xFCE] << 8) | sDmem[0xFCF]);
+     host_rsp_start(sDmem, sImem, sSpPc, sSpMemAddr, sSpDramAddr, sSpStatus, sSpSemaphore, sDpcStatus);
+     if (host_audio_async_enabled()) {
+         /* The microcode runs on its own thread while the game goes on, as the RSP runs beside the CPU on the console; its end (SP_STATUS, interrupt) is reported by audio_collect
+@@ -249,6 +251,11 @@ void HostHwGfxPump(unsigned int budget) { gfx_pump(budget); audio_collect(0); }
+ void HostHwRspPump(void) { audio_collect(0); }
+ int HostHwRspBusy(void) { return sAudBusy; }
+ void HostHwRspSettle(void) { audio_settle(); }
++/* port: s0_espera - for the sound output (hw_ai.c), which waits for the run that fills its buffer. The GB Tower's two screen programs (OSTask.ucode_boot_size 0xDF8 and 0xE38:
++ * they are loaded in place of the boot code, which is 0xD0 bytes in every other task) write no sound; the Game Boy's sound is made by the CPU. */
++static int sAudIsGbScreen;
++void HostHwRspSettleSound(void) { if (!sAudIsGbScreen || host_rsp_settle_all()) audio_settle(); }
++static void HostHwRspNoteTask(u32 boot_size) { sAudIsGbScreen = boot_size == 0xDF8 || boot_size == 0xE38; }
+ unsigned HostHwRspJobSeq(void) { return sAudJobSeq; }
+ unsigned HostHwRspJobsDone(void) { return sAudDone; }
+ unsigned long long HostHwRspSinceStartNs(void) { unsigned long long n = host_now_ns(); return n > sAudStartNs ? n - sAudStartNs : 0; }
+diff --git a/games/Kyujo0/src/ultra/os_sched.c b/games/Kyujo0/src/ultra/os_sched.c
+index 918f246..3f6581b 100644
+--- a/games/Kyujo0/src/ultra/os_sched.c
++++ b/games/Kyujo0/src/ultra/os_sched.c
+@@ -337,7 +337,9 @@ static int service_events(void)
+     /* The audio run that is still on its worker (about 1 ms of work, but on a loaded machine a starved thread may need tens of ms) ends first and is reported (event SP,
+      * a lower number than VI, so it is taken first below): on the console it is long over when a retrace comes. If the scheduler thread gets the retrace first it finds the last
+      * audio task still active, cannot start the next one in time and replaces it with the one after: an output buffer is not rewritten and is played again. */
+-    HostHwRspSettle();
++    /* port: s0_espera - only a retrace waits for the run (in the loop below). It used to be waited for at every event; in the GB Tower the RSP draws the Game Boy
++     * screen for 5 ms and more on a slow CPU, and each controller, sound or cartridge event stopped the Game Boy's CPU for the rest of that time. */
++    if (host_rsp_settle_all()) HostHwRspSettle(); else HostHwRspPump();
+     sInServicing = 1;
+     sIE = 0;                                               /* interrupts are off while an interrupt is handled */
+     cur->state = OS_STATE_RUNNABLE;
+@@ -347,6 +349,11 @@ static int service_events(void)
+             skipped[nskipped++] = ev;
+             continue;
+         }
++        if (ev == OS_EVENT_VI && HostHwRspBusy()) {        /* port: s0_espera - its end (event SP) is delivered first */
++            HostHwRspSettle();
++            host_event_post(ev);
++            continue;
++        }
+         if (ev == OS_EVENT_VI && hold_retrace()) {         /* see audio_thread_at_work: not while the audio thread is building its frame */
+             skipped[nskipped++] = ev;
+             continue;

@@ -1,0 +1,44 @@
+diff --git a/games/Kyujo0/port/patches/0040-gb-handover-after-fast-load.patch b/games/Kyujo0/port/patches/0040-gb-handover-after-fast-load.patch
+new file mode 100644
+index 0000000..bc704db
+--- /dev/null
++++ b/games/Kyujo0/port/patches/0040-gb-handover-after-fast-load.patch
+@@ -0,0 +1,22 @@
++Port patch 0040 - GB Player: hand over to a streamed cartridge also when its load finished before the boot logo
++Why: a Japanese cartridge the emulator has a bank list for (Pocket Monsters Midori) is streamed in while the Game Boy runs a boot stub that ends in `jr $` at 0x100; GbEmu_UpdateFrame puts the cartridge's real first 0x102 bytes back once the Game Boy PC is 0x100, but only while banks are still streaming (D_81156476 != 0). On the console the boot logo always ends long before the ~27 s load. The trilogy loads the Transfer Pak at 5% of the console's time, so the 32 banks are in before the logo has finished scrolling: the stream ends, the check never runs again, and the Game Boy stays in the stub's loop with the Nintendo logo on screen (seen on an RG52 Mini; with KYUJO_PAK_PERCENT=20 the same cartridge boots).
++How: the same hand-over (header bytes and the two graphics copies of the original) also runs at the start of the frame when the stream has ended, D_811565A4 is still set and the PC is 0x100. With the original timing the stream is never over at that point, so nothing changes there.
++
++--- a/src/fragments/audio_and_gb_emulator/gb_emu_frame.c
+++++ b/src/fragments/audio_and_gb_emulator/gb_emu_frame.c
++@@ -138,6 sha256=8e1470365b7e2695bcd426f20db4e1147a88db2198c1d788d8186f019a544a2b @@
++=3
+++    /* PORT (patch 0040): the hand-over to the cartridge (put the real header bytes back once the boot stub reaches its `jr $` at 0x100) is also
+++     * done when the bank stream has already finished. On the console the boot logo always ends long before the streamed load, so the check
+++     * below, which runs only while banks are still streaming, always sees it; a faster Transfer Pak (the trilogy loads at 5% of the console's
+++     * time) can finish the load first, and the Game Boy then stays in the stub's loop with the Nintendo logo on screen forever. */
+++    if (D_81156476 == 0 && D_811565A4 != 0 && GB_RUN->gbPc == 0x100) {
+++        if (--D_811565A4 == 0) {
+++            func_800093E0(D_8112AF3C, D_811645F0);
+++            func_800093E0(D_81130024, D_811725F0);
+++            for (j = 0; j < 258; j++) {
+++                GB_RUN->rom[j] = D_811565A8[j];
+++            }
+++        }
+++    }
++=3
+diff --git a/games/Kyujo0/src/platform/host_gbpak.c b/games/Kyujo0/src/platform/host_gbpak.c
+index 4150c9c..feba089 100644
+--- a/games/Kyujo0/src/platform/host_gbpak.c
++++ b/games/Kyujo0/src/platform/host_gbpak.c
+@@ -489,7 +489,10 @@ static void cart_write(GbPak *p, unsigned addr, unsigned char v)
+             p->ram[idx] = v;
+             p->dirty = 1;
+             p->rejected_written = 0;
+-            p->view_stale = 1;                           /* (only used by a Japanese cartridge) the view must be rebuilt from this */
++            /* (only used by a Japanese cartridge or a view) the view must be rebuilt from this. Not for the Stadium's RAM test pattern
++             * (is_probe_area): rebuilding there threw away the save the Stadium had written into the view, so its next read failed the
++             * checksum it remembered and it stopped on "the Game Boy Game Pak's connector has a problem" (seen after a battle, Stadium 0, Red). */
++            if (!is_probe_area(p, idx)) p->view_stale = 1;
+             p->last_write_ns = host_now_ns();
+         }
+         return;

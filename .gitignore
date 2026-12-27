@@ -1,0 +1,18 @@
+# nunca publicar: jogos, saves, código gerado a partir dos jogos e pacotes prontos
+*.z64
+*.n64
+*.v64
+*.gb
+*.gbc
+*.sav
+*.srm
+*.bin
+*.inc
+*.zip
+/work/
+/dist/
+/roms/
+KyujoTrilogy
+trilogy.cfg
+log.txt
+__pycache__/

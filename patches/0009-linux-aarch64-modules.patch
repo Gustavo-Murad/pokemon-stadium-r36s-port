@@ -1,0 +1,32 @@
+diff --git a/tools/build_modules.py b/tools/build_modules.py
+index c54b78d..e0bbe42 100644
+--- a/tools/build_modules.py
++++ b/tools/build_modules.py
+@@ -50,7 +50,8 @@ def main():
+     ap.add_argument("target")
+     a = ap.parse_args()
+     games = a.work / "games"
+-    out = a.root / "build" / ("modules-" + a.target)
++    arch = os.environ.get("TRILOGY_LINUX_ARCH", "") if a.target == "linux" else ""      # port: "-aarch64" takes the cross-compiled objects
++    out = a.root / "build" / ("modules-" + a.target + arch)
+     shutil.rmtree(out, ignore_errors=True)
+     out.mkdir(parents=True)
+     mm = [sys.executable, "-I", str(a.root / "tools" / "make_module.py")]
+@@ -61,12 +62,12 @@ def main():
+     if t == "linux":
+         tools = ["--ld", "ld.lld", "--objcopy", "llvm-objcopy", "--nm", "llvm-nm"]
+         stadium = {
+-            "kyujo": games / "Kyujo/build/shell-linux",
+-            "kyujo_rev1": games / "Kyujo/build/shell-linux_us_rev1",
+-            "kyujo_rev2": games / "Kyujo/build/shell-linux_us_rev2",
+-            "kyujo0": games / "Kyujo0/build/shell-linux",
++            "kyujo": games / ("Kyujo/build/shell-linux%s" % arch),
++            "kyujo_rev1": games / ("Kyujo/build/shell-linux%s_us_rev1" % arch),
++            "kyujo_rev2": games / ("Kyujo/build/shell-linux%s_us_rev2" % arch),
++            "kyujo0": games / ("Kyujo0/build/shell-linux%s" % arch),
+         }
+-        k2dir, k2target = games / "kyujo2/build/native-linux", "Kyujo2"
++        k2dir, k2target = games / ("kyujo2/build/native-linux%s" % arch), "Kyujo2"
+     elif t == "windows":
+         def win_tool(name):
+             cand = k2tools / name

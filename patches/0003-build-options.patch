@@ -1,0 +1,113 @@
+diff --git a/games/Kyujo/tools/native/build_shell.py b/games/Kyujo/tools/native/build_shell.py
+index 6539fb1..f569171 100644
+--- a/games/Kyujo/tools/native/build_shell.py
++++ b/games/Kyujo/tools/native/build_shell.py
+@@ -120,7 +120,7 @@ def main():
+     ap.add_argument("--api", type=int, default=24, help="Android API level the library is built for (target android)")
+     ap.add_argument("--sdl-lib", default="", help="folder that holds libSDL2.so built for the ABI (target android)")
+     ap.add_argument("--cc", default="clang")
+-    ap.add_argument("--opt", default="O1")
++    ap.add_argument("--opt", default=os.environ.get("KYUJO_OPT", "O1"))
+     ap.add_argument("--outputs", type=int, default=16, help="number of C files wasm2c splits the module into (compile in parallel, bounded memory)")
+     ap.add_argument("--trace-fn", action="store_true", help="diagnostics: every generated function records its index in a ring (core_fn_ring), for stall reports")
+     ap.add_argument("--gpu", action="store_true", help="build the OpenGL ES renderer (shell/core/gpu_gles.c) and the --gpu option of the headless front")
+@@ -172,7 +172,7 @@ def main():
+         arch = []
+         quiet = "-Wno-everything"
+         sdl_inc = ["-I" + a.sdl_include] if a.sdl_include else []
+-    flags = ["-" + a.opt, "-g0", "-DWASM_RT_USE_MMAP=0", "-DWASM_RT_MEMCHECK_BOUNDS_CHECK=1", "-I" + gen, "-I" + rt,
++    flags = ["-" + a.opt, "-g0", *(["-DWASM_RT_USE_MMAP=1", "-DWASM_RT_MEMCHECK_GUARD_PAGES=1"] if os.environ.get("KYUJO_GUARD") == "1" else ["-DWASM_RT_USE_MMAP=0", "-DWASM_RT_MEMCHECK_BOUNDS_CHECK=1"]), *os.environ.get("KYUJO_CORE_FLAGS", "").split(), "-I" + gen, "-I" + rt,
+              "-I" + os.path.join(REPO, "shell", "core"), "-I" + os.path.join(REPO, "src", "render"), "-I" + os.path.join(REPO, "src", "platform"),
+              "-DRDP_SHELL_NATIVE", quiet] + arch
+     if a.front == "sdl":
+diff --git a/games/Kyujo0/tools/native/build_shell.py b/games/Kyujo0/tools/native/build_shell.py
+index bb18cdc..2745445 100644
+--- a/games/Kyujo0/tools/native/build_shell.py
++++ b/games/Kyujo0/tools/native/build_shell.py
+@@ -91,6 +91,51 @@ def add_yield_points(gen, trace):
+         open(path, "w").write(text)
+ 
+ 
++I2P_INLINE = """
++/* port: HostI2P / HostP2I (host_be.c) in place; whatever is not decided here goes to the function itself */
++static inline __attribute__((always_inline)) u32 port_i2p(w2c_kyujo* instance, u32 a) {
++  if (__builtin_expect(a - 0x%(base)Xu <= 0x%(bytes)Xu, 1)) return %(image)du + (a - 0x%(base)Xu);
++  if (__builtin_constant_p(a) && a - 0x81000000u < 0x0F000000u) {
++    u32 b;
++    __builtin_memcpy(&b, (&instance->w2c_memory)->data + %(image)du + 0x%(table)Xu + (((a >> 20) & 0xFFu) - 0x10u) * 8u, 4);
++    b = __builtin_bswap32(b) - 0x%(base)Xu;
++    if (__builtin_expect(b < 0x%(bytes)Xu, 1)) return %(image)du + b + (a & 0xFFFFFu);
++  }
++  return %(i2p)s(instance, a);
++}
++static inline __attribute__((always_inline)) u32 port_p2i(u32 p) {
++  u32 off = p - %(image)du;
++  return off <= 0x%(bytes)Xu ? 0x%(base)Xu + off : p;
++}
++"""
++
++
++def inline_address_translation(gen, console_map):
++    """port: finds the two functions in wasm2c's output by their constants (checked strictly) and replaces the calls by port_i2p / port_p2i."""
++    m = re.search(r"gHostImageBase = (0x[0-9A-F]+)u, gHostImageBytes = (0x[0-9A-F]+)u", open(console_map).read())
++    t = re.search(r"gHostFragmentTableOffset = (0x[0-9A-F]+)u", open(console_map).read())
++    v = {"base": int(m.group(1), 16), "bytes": int(m.group(2), 16), "table": int(t.group(1), 16)}
++    fn = re.compile(r"^u32 (w2c_kyujo_f\d+)\(w2c_kyujo\* instance, u32 var_p0\) \{\n(.*?)^\}", re.M | re.S)
++    paths = sorted(glob.glob(os.path.join(gen, "kyujo_*.c")))
++    texts = {p: open(p).read() for p in paths}
++    bodies = [(m.group(1), m.group(2)) for p in paths for m in fn.finditer(texts[p])]
++    i2p = [(n, b) for n, b in bodies if all(c in b for c in ("= 1610612736u;", "= 2130706432u;", "= 251658239u;", "= 1048575u;"))]
++    if len(i2p) != 1: sys.exit("port: HostI2P not found exactly once in wasm2c's output (%d)" % len(i2p))
++    big = lambda b: [int(x) for x in re.findall(r"= (\d{6,})u;", b)]
++    addrs = big(i2p[0][1]); image = max(set(addrs), key=lambda x: (addrs.count(x), x))
++    p2i = [n for n, b in bodies if len(b) < 1600 and sorted(set(big(b)))[-1:] == [image] and len(set(big(b))) == 3 and set(big(b)) <= set(addrs) and "store" not in b]
++    if len(p2i) != 1: sys.exit("port: HostP2I not found exactly once in wasm2c's output (%d)" % len(p2i))
++    v.update(image=image, i2p=i2p[0][0])
++    decl, total = I2P_INLINE % v, 0
++    for p in paths:
++        s = texts[p]
++        s, a = re.subn(r"= %s\(instance, (var_\w+)\);" % i2p[0][0], r"= port_i2p(instance, \1);", s)
++        s, b = re.subn(r"= %s\(instance, (var_\w+)\);" % p2i[0], r"= port_p2i(\1);", s)
++        total += a + b
++        open(p, "w").write(s.replace('#include "kyujo-impl.h"\n', '#include "kyujo-impl.h"\n' + decl, 1))
++    print("port: address translation in place at %d calls (%s, %s, image %d)" % (total, i2p[0][0], p2i[0], image))
++
++
+ def patch_lenient_calls(path):
+     """Replaces wasm2c's strict indirect-call check in the generated header by the lenient one (see LENIENT_NOTE). Fails if wasm2c's text changed."""
+     import re
+@@ -120,7 +165,7 @@ def main():
+     ap.add_argument("--api", type=int, default=24, help="Android API level the library is built for (target android)")
+     ap.add_argument("--sdl-lib", default="", help="folder that holds libSDL2.so built for the ABI (target android)")
+     ap.add_argument("--cc", default="clang")
+-    ap.add_argument("--opt", default="O1")
++    ap.add_argument("--opt", default=os.environ.get("KYUJO_OPT", "O1"))
+     ap.add_argument("--outputs", type=int, default=16, help="number of C files wasm2c splits the module into (compile in parallel, bounded memory)")
+     ap.add_argument("--trace-fn", action="store_true", help="diagnostics: every generated function records its index in a ring (core_fn_ring), for stall reports")
+     ap.add_argument("--gpu", action="store_true", help="build the OpenGL ES renderer (shell/core/gpu_gles.c) and the --gpu option of the headless front")
+@@ -135,7 +180,7 @@ def main():
+     os.makedirs(gen, exist_ok=True)
+     wasm = os.path.abspath(a.wasm)
+     stamp = os.path.join(gen, "kyujo.stamp")
+-    want_stamp = "yield3" + (":trace-fn" if a.trace_fn else "")
++    want_stamp = "yield3-i2p1" + (":trace-fn" if a.trace_fn else "")
+     have_stamp = open(stamp).read() if os.path.exists(stamp) else None
+     if have_stamp != want_stamp or os.path.getmtime(stamp) < os.path.getmtime(wasm):
+         for old in glob.glob(os.path.join(gen, "*.c")) + glob.glob(os.path.join(gen, "*.o")):
+@@ -143,6 +188,7 @@ def main():
+         run([w2c, wasm, "--num-outputs=%d" % a.outputs, "-n", "kyujo", "-o", os.path.join(gen, "kyujo.c")], "wasm2c")
+         patch_lenient_calls(os.path.join(gen, "kyujo-impl.h"))
+         add_yield_points(gen, a.trace_fn)
++        inline_address_translation(gen, os.path.join(wasm.replace("-opt.wasm", ""), "gen", "console_map.c"))
+         open(stamp, "w").write(want_stamp)
+     switch = a.target == "switch"
+     android = a.target == "android"
+@@ -172,7 +218,7 @@ def main():
+         arch = []
+         quiet = "-Wno-everything"
+         sdl_inc = ["-I" + a.sdl_include] if a.sdl_include else []
+-    flags = ["-" + a.opt, "-g0", "-DWASM_RT_USE_MMAP=0", "-DWASM_RT_MEMCHECK_BOUNDS_CHECK=1", "-I" + gen, "-I" + rt,
++    flags = ["-" + a.opt, "-g0", *(["-DWASM_RT_USE_MMAP=1", "-DWASM_RT_MEMCHECK_GUARD_PAGES=1"] if os.environ.get("KYUJO_GUARD") == "1" else ["-DWASM_RT_USE_MMAP=0", "-DWASM_RT_MEMCHECK_BOUNDS_CHECK=1"]), *os.environ.get("KYUJO_CORE_FLAGS", "").split(), "-I" + gen, "-I" + rt,
+              "-I" + os.path.join(REPO, "shell", "core"), "-I" + os.path.join(REPO, "src", "render"), "-I" + os.path.join(REPO, "src", "platform"),
+              "-DRDP_SHELL_NATIVE", quiet] + arch
+     if a.front == "sdl":

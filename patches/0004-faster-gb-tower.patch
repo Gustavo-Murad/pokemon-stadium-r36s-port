@@ -1,0 +1,272 @@
+diff --git a/games/Kyujo/shell/core/core_host.c b/games/Kyujo/shell/core/core_host.c
+index 33c6443..f45546c 100644
+--- a/games/Kyujo/shell/core/core_host.c
++++ b/games/Kyujo/shell/core/core_host.c
+@@ -391,6 +391,32 @@ void w2c_shell_present(struct w2c_shell *sh, uint32_t rgb, uint32_t w, uint32_t
+     if (p && gCore.front.present) gCore.front.present(p, w, h, gCore.front.user);
+ }
+ 
++/* port: the filter of the sound converter (host_audio.c, to_device_rate): weights k[t] + (k[t + taps] - k[t]) * mix over interleaved stereo floats */
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++void w2c_shell_fir(struct w2c_shell *sh, uint32_t k, uint32_t src, float mix, uint32_t taps, uint32_t out)
++{
++    const float *k0 = (const float *)core_mem(k, taps * 8), *k1 = k0 + taps, *s = (const float *)core_mem(src, taps * 8);
++    float *o = (float *)core_mem(out, 8), l = 0.f, r = 0.f;
++    uint32_t t = 0;
++    (void)sh;
++    if (!k0 || !s || !o) return;
++#if defined(__aarch64__)
++    {
++        float32x4_t L = vdupq_n_f32(0.f), Rr = vdupq_n_f32(0.f);
++        for (; t + 4 <= taps; t += 4) {
++            float32x4_t a = vld1q_f32(k0 + t), w = vfmaq_n_f32(a, vsubq_f32(vld1q_f32(k1 + t), a), mix);
++            float32x4x2_t v = vld2q_f32(s + 2 * t);
++            L = vfmaq_f32(L, w, v.val[0]); Rr = vfmaq_f32(Rr, w, v.val[1]);
++        }
++        l = vaddvq_f32(L); r = vaddvq_f32(Rr);
++    }
++#endif
++    for (; t < taps; t++) { float w = k0[t] + (k1[t] - k0[t]) * mix; l += w * s[2 * t]; r += w * s[2 * t + 1]; }
++    o[0] = l; o[1] = r;
++}
++
+ void w2c_shell_audio_write(struct w2c_shell *sh, uint32_t ptr, uint32_t len)
+ {
+     const uint8_t *p = core_mem(ptr, len);
+diff --git a/games/Kyujo/shell/core/mips_native.c b/games/Kyujo/shell/core/mips_native.c
+index ca0865f..587412c 100644
+--- a/games/Kyujo/shell/core/mips_native.c
++++ b/games/Kyujo/shell/core/mips_native.c
+@@ -485,6 +485,9 @@ static inline const Block *blk_lookup(Cpu *c, u32 pc)
+     return build_block(c, b, pc);
+ }
+ 
++/* port: a delay slot that could not be moved in front of its branch (rare) */
++static __attribute__((noinline)) void exec_slot(Cpu *c, const DInst *d, u32 pc) { exec_plain(c, d, pc); }
++
+ static u32 run_blocks(Cpu *c, u32 entry)
+ {
+     static const void *const T[OP_COUNT] = {
+@@ -496,8 +499,8 @@ static u32 run_blocks(Cpu *c, u32 entry)
+         [OP_LB] = &&L_LB, [OP_LBU] = &&L_LBU, [OP_LH] = &&L_LH, [OP_LHU] = &&L_LHU, [OP_LW] = &&L_LW, [OP_LWU] = &&L_LWU, [OP_LD] = &&L_LD,
+         [OP_SB] = &&L_SB, [OP_SH] = &&L_SH, [OP_SW] = &&L_SW, [OP_SD] = &&L_SD,
+         [OP_BAD_SPECIAL] = &&L_BAD, [OP_BAD_OP] = &&L_BAD,
+-        [OP_J] = &&L_BR, [OP_JAL] = &&L_BR, [OP_JR] = &&L_BR, [OP_JALR] = &&L_BR, [OP_BEQ] = &&L_BR, [OP_BNE] = &&L_BR, [OP_BLEZ] = &&L_BR,
+-        [OP_BGTZ] = &&L_BR, [OP_BLTZ] = &&L_BR, [OP_BGEZ] = &&L_BR, [OP_BLTZAL] = &&L_BR, [OP_BGEZAL] = &&L_BR, [OP_BAD_REGIMM] = &&L_BAD,
++        [OP_J] = &&L_FJ, [OP_JAL] = &&L_BR, [OP_JR] = &&L_FJR, [OP_JALR] = &&L_BR, [OP_BEQ] = &&L_FBEQ, [OP_BNE] = &&L_FBNE, [OP_BLEZ] = &&L_FBLEZ,
++        [OP_BGTZ] = &&L_FBGTZ, [OP_BLTZ] = &&L_FBLTZ, [OP_BGEZ] = &&L_FBGEZ, [OP_BLTZAL] = &&L_BR, [OP_BGEZAL] = &&L_BR, [OP_BAD_REGIMM] = &&L_BAD,
+         [OP_FALL] = &&L_FALL, [OP_BADSLOT] = &&L_BADSLOT,
+     };
+     u64 *r = c->r;
+@@ -589,6 +592,31 @@ L_BAD: bad(c, p->op == OP_BAD_SPECIAL ? "unsupported register instruction" : "un
+ L_BADSLOT: bad(c, "a branch in a branch delay slot", p->pc + 4, fetch(c, p->pc + 4), 0); NEXT();
+ L_FALL: pc = p->imm; START_BLOCK();
+ 
++/* port: the common branches, one path each (the general one below decides everything again with a switch). A taken back branch keeps the ring of the
++ * stall report, the preemption test and the hand-over of the lock. */
++#define FAST_BR(cond, dest) do { \
++        int tk = (cond); u32 bpc = p->pc; target = (dest); \
++        c->sh->instr++; \
++        if (__builtin_expect(p[1].op != OP_NOP, 0)) exec_slot(c, p + 1, bpc + 4); \
++        if (!tk) { pc = bpc + 8; START_BLOCK(); } \
++        if (target <= bpc) { sRing[sRingN++ & 15] = bpc; goto L_BACK; } \
++        pc = target; START_BLOCK(); \
++    } while (0)
++L_FJ: FAST_BR(1, p->imm);
++L_FJR: if (__builtin_expect((u32)r[p->rs] == RETURN_SENTINEL, 0)) goto L_BR;
++    FAST_BR(1, (u32)r[p->rs]);
++L_FBEQ: FAST_BR(r[p->rs] == r[p->rt], p->imm);
++L_FBNE: FAST_BR(r[p->rs] != r[p->rt], p->imm);
++L_FBLEZ: FAST_BR((s64)r[p->rs] <= 0, p->imm);
++L_FBGTZ: FAST_BR((s64)r[p->rs] > 0, p->imm);
++L_FBLTZ: FAST_BR((s64)r[p->rs] < 0, p->imm);
++L_FBGEZ: FAST_BR((s64)r[p->rs] >= 0, p->imm);
++L_BACK:
++    { u32 bpc = target; if (target <= bpc && (*(volatile u32 *)(gM + c->sh->preempt_flag))) { unsigned long long t0 = host_now_ns(); MIPS_PREEMPT(); c->sh->ns_yield += host_now_ns() - t0; } }
++    MIPS_YIELD();
++    pc = target;
++    START_BLOCK();
++
+ L_BR:
+     {
+         u32 bpc = p->pc;
+diff --git a/games/Kyujo/src/platform/host_audio.c b/games/Kyujo/src/platform/host_audio.c
+index fabf4b1..439863a 100644
+--- a/games/Kyujo/src/platform/host_audio.c
++++ b/games/Kyujo/src/platform/host_audio.c
+@@ -421,6 +421,9 @@ static int rs_build(double cut)
+     return 1;
+ }
+ 
++#if defined(__wasm__)
++__attribute__((import_module("shell"), import_name("fir"))) void shell_fir(const float *k, const float *src, float mix, unsigned taps, float *out);
++#endif
+ static unsigned to_device_rate(const unsigned char *le, unsigned frames, unsigned rate, unsigned char **out)
+ {
+     static unsigned char *buf;
+@@ -461,11 +464,15 @@ static unsigned to_device_rate(const unsigned char *le, unsigned frames, unsigne
+         k0 = sKernel + (size_t)ph * RS_TAPS;
+         k1 = k0 + RS_TAPS;
+         src = in + 2 * (size_t)(RS_TAPS + base - RS_HALF + 1);
++#if defined(__wasm__)                                         /* port: done by the shell (core_host.c), four taps at a time */
++        { float lr[2]; shell_fir(k0, src, mix, RS_TAPS, lr); l = lr[0]; r = lr[1]; (void)t; (void)k1; }
++#else
+         for (t = 0; t < RS_TAPS; t++) {
+             float wgt = k0[t] + (k1[t] - k0[t]) * mix;
+             l += wgt * src[2 * t];
+             r += wgt * src[2 * t + 1];
+         }
++#endif
+         ol = l < -32768.f ? -32768.f : l > 32767.f ? 32767.f : l;
+         orr = r < -32768.f ? -32768.f : r > 32767.f ? 32767.f : r;
+         {
+diff --git a/games/Kyujo/src/platform/sp_shared.h b/games/Kyujo/src/platform/sp_shared.h
+index c2ecf8a..5d90529 100644
+--- a/games/Kyujo/src/platform/sp_shared.h
++++ b/games/Kyujo/src/platform/sp_shared.h
+@@ -102,10 +102,19 @@ static inline void sp_dma_copy(unsigned char *dmem, unsigned char *imem, unsigne
+             continue;
+         }
+         dram = SP_DRAM_PTR(da);
++#ifdef RDP_SHELL_NATIVE      /* port: whole pieces, cut where the 4 KB memory wraps */
++        for (i = 0; i < row_len;) {
++            unsigned int o = (mem_off + i) & 0xFFF, n = 0x1000 - o;
++            if (n > row_len - i) n = row_len - i;
++            if (to_sp) __builtin_memcpy(mem + o, dram + i, n); else __builtin_memcpy(dram + i, mem + o, n);
++            i += n;
++        }
++#else
+         for (i = 0; i < row_len; i++) {
+             unsigned char *m = &mem[(mem_off + i) & 0xFFF];
+             if (to_sp) *m = dram[i]; else dram[i] = *m;
+         }
++#endif
+         mem_off = (mem_off + row_len) & 0xFFF;
+         da += row_len + skip;
+     }
+diff --git a/games/Kyujo0/shell/core/core_host.c b/games/Kyujo0/shell/core/core_host.c
+index a815d5c..e32bd23 100644
+--- a/games/Kyujo0/shell/core/core_host.c
++++ b/games/Kyujo0/shell/core/core_host.c
+@@ -457,6 +457,32 @@ void w2c_shell_present(struct w2c_shell *sh, uint32_t rgb, uint32_t w, uint32_t
+     if (p && gCore.front.present) gCore.front.present(p, w, h, gCore.front.user);
+ }
+ 
++/* port: the filter of the sound converter (host_audio.c, to_device_rate): weights k[t] + (k[t + taps] - k[t]) * mix over interleaved stereo floats */
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++void w2c_shell_fir(struct w2c_shell *sh, uint32_t k, uint32_t src, float mix, uint32_t taps, uint32_t out)
++{
++    const float *k0 = (const float *)core_mem(k, taps * 8), *k1 = k0 + taps, *s = (const float *)core_mem(src, taps * 8);
++    float *o = (float *)core_mem(out, 8), l = 0.f, r = 0.f;
++    uint32_t t = 0;
++    (void)sh;
++    if (!k0 || !s || !o) return;
++#if defined(__aarch64__)
++    {
++        float32x4_t L = vdupq_n_f32(0.f), Rr = vdupq_n_f32(0.f);
++        for (; t + 4 <= taps; t += 4) {
++            float32x4_t a = vld1q_f32(k0 + t), w = vfmaq_n_f32(a, vsubq_f32(vld1q_f32(k1 + t), a), mix);
++            float32x4x2_t v = vld2q_f32(s + 2 * t);
++            L = vfmaq_f32(L, w, v.val[0]); Rr = vfmaq_f32(Rr, w, v.val[1]);
++        }
++        l = vaddvq_f32(L); r = vaddvq_f32(Rr);
++    }
++#endif
++    for (; t < taps; t++) { float w = k0[t] + (k1[t] - k0[t]) * mix; l += w * s[2 * t]; r += w * s[2 * t + 1]; }
++    o[0] = l; o[1] = r;
++}
++
+ void w2c_shell_audio_write(struct w2c_shell *sh, uint32_t ptr, uint32_t len)
+ {
+     const uint8_t *p = core_mem(ptr, len);
+diff --git a/games/Kyujo0/shell/core/mips_native.c b/games/Kyujo0/shell/core/mips_native.c
+index 989c08f..62b8042 100644
+--- a/games/Kyujo0/shell/core/mips_native.c
++++ b/games/Kyujo0/shell/core/mips_native.c
+@@ -509,6 +509,9 @@ static inline const Block *blk_lookup(Cpu *c, u32 pc)
+     return build_block(c, b, pc);
+ }
+ 
++/* port: a delay slot that could not be moved in front of its branch (rare) */
++static __attribute__((noinline)) void exec_slot(Cpu *c, const DInst *d, u32 pc) { exec_plain(c, d, pc); }
++
+ static u32 run_blocks(Cpu *c, u32 entry)
+ {
+     static const void *const T[OP_COUNT] = {
+@@ -520,8 +523,8 @@ static u32 run_blocks(Cpu *c, u32 entry)
+         [OP_LB] = &&L_LB, [OP_LBU] = &&L_LBU, [OP_LH] = &&L_LH, [OP_LHU] = &&L_LHU, [OP_LW] = &&L_LW, [OP_LWU] = &&L_LWU, [OP_LD] = &&L_LD,
+         [OP_SB] = &&L_SB, [OP_SH] = &&L_SH, [OP_SW] = &&L_SW, [OP_SD] = &&L_SD,
+         [OP_BAD_SPECIAL] = &&L_BAD, [OP_BAD_OP] = &&L_BAD,
+-        [OP_J] = &&L_BR, [OP_JAL] = &&L_BR, [OP_JR] = &&L_BR, [OP_JALR] = &&L_BR, [OP_BEQ] = &&L_BR, [OP_BNE] = &&L_BR, [OP_BLEZ] = &&L_BR,
+-        [OP_BGTZ] = &&L_BR, [OP_BLTZ] = &&L_BR, [OP_BGEZ] = &&L_BR, [OP_BLTZAL] = &&L_BR, [OP_BGEZAL] = &&L_BR, [OP_BAD_REGIMM] = &&L_BAD,
++        [OP_J] = &&L_FJ, [OP_JAL] = &&L_BR, [OP_JR] = &&L_FJR, [OP_JALR] = &&L_BR, [OP_BEQ] = &&L_FBEQ, [OP_BNE] = &&L_FBNE, [OP_BLEZ] = &&L_FBLEZ,
++        [OP_BGTZ] = &&L_FBGTZ, [OP_BLTZ] = &&L_FBLTZ, [OP_BGEZ] = &&L_FBGEZ, [OP_BLTZAL] = &&L_BR, [OP_BGEZAL] = &&L_BR, [OP_BAD_REGIMM] = &&L_BAD,
+         [OP_FALL] = &&L_FALL, [OP_BADSLOT] = &&L_BADSLOT,
+     };
+     u64 *r = c->r;
+@@ -613,6 +616,31 @@ L_BAD: bad(c, p->op == OP_BAD_SPECIAL ? "unsupported register instruction" : "un
+ L_BADSLOT: bad(c, "a branch in a branch delay slot", p->pc + 4, fetch(c, p->pc + 4), 0); NEXT();
+ L_FALL: pc = p->imm; START_BLOCK();
+ 
++/* port: the common branches, one path each (the general one below decides everything again with a switch). A taken back branch keeps the ring of the
++ * stall report, the preemption test and the hand-over of the lock. */
++#define FAST_BR(cond, dest) do { \
++        int tk = (cond); u32 bpc = p->pc; target = (dest); \
++        c->sh->instr++; \
++        if (__builtin_expect(p[1].op != OP_NOP, 0)) exec_slot(c, p + 1, bpc + 4); \
++        if (!tk) { pc = bpc + 8; START_BLOCK(); } \
++        if (target <= bpc) { sRing[sRingN++ & 15] = bpc; goto L_BACK; } \
++        pc = target; START_BLOCK(); \
++    } while (0)
++L_FJ: FAST_BR(1, p->imm);
++L_FJR: if (__builtin_expect((u32)r[p->rs] == RETURN_SENTINEL, 0)) goto L_BR;
++    FAST_BR(1, (u32)r[p->rs]);
++L_FBEQ: FAST_BR(r[p->rs] == r[p->rt], p->imm);
++L_FBNE: FAST_BR(r[p->rs] != r[p->rt], p->imm);
++L_FBLEZ: FAST_BR((s64)r[p->rs] <= 0, p->imm);
++L_FBGTZ: FAST_BR((s64)r[p->rs] > 0, p->imm);
++L_FBLTZ: FAST_BR((s64)r[p->rs] < 0, p->imm);
++L_FBGEZ: FAST_BR((s64)r[p->rs] >= 0, p->imm);
++L_BACK:
++    { u32 bpc = target; if (target <= bpc && (*(volatile u32 *)(gM + c->sh->preempt_flag))) { unsigned long long t0 = host_now_ns(); MIPS_PREEMPT(); c->sh->ns_yield += host_now_ns() - t0; } }
++    MIPS_YIELD();
++    pc = target;
++    START_BLOCK();
++
+ L_BR:
+     {
+         u32 bpc = p->pc;
+diff --git a/games/Kyujo0/src/platform/host_audio.c b/games/Kyujo0/src/platform/host_audio.c
+index 2ed988e..c7a32cb 100644
+--- a/games/Kyujo0/src/platform/host_audio.c
++++ b/games/Kyujo0/src/platform/host_audio.c
+@@ -506,6 +506,9 @@ static int rs_build(double cut)
+     return 1;
+ }
+ 
++#if defined(__wasm__)
++__attribute__((import_module("shell"), import_name("fir"))) void shell_fir(const float *k, const float *src, float mix, unsigned taps, float *out);
++#endif
+ static unsigned to_device_rate(const unsigned char *le, unsigned frames, unsigned rate, unsigned char **out)
+ {
+     static unsigned char *buf;
+@@ -553,11 +556,15 @@ static unsigned to_device_rate(const unsigned char *le, unsigned frames, unsigne
+         k0 = sKernel + (size_t)ph * RS_TAPS;
+         k1 = k0 + RS_TAPS;
+         src = in + 2 * (size_t)(RS_TAPS + base - RS_HALF + 1);
++#if defined(__wasm__)                                         /* port: done by the shell (core_host.c), four taps at a time */
++        { float lr[2]; shell_fir(k0, src, mix, RS_TAPS, lr); l = lr[0]; r = lr[1]; (void)t; (void)k1; }
++#else
+         for (t = 0; t < RS_TAPS; t++) {
+             float wgt = k0[t] + (k1[t] - k0[t]) * mix;
+             l += wgt * src[2 * t];
+             r += wgt * src[2 * t + 1];
+         }
++#endif
+         ol = l < -32768.f ? -32768.f : l > 32767.f ? 32767.f : l;
+         orr = r < -32768.f ? -32768.f : r > 32767.f ? 32767.f : r;
+         {

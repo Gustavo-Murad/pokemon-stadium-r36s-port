@@ -1,0 +1,426 @@
+diff --git a/games/Kyujo/src/rsp/rsp_cpu.c b/games/Kyujo/src/rsp/rsp_cpu.c
+index b0858a4..92e08e5 100644
+--- a/games/Kyujo/src/rsp/rsp_cpu.c
++++ b/games/Kyujo/src/rsp/rsp_cpu.c
+@@ -71,9 +71,17 @@ typedef struct {
+      * it waits for. poll_valid/poll_value remember the last SP_STATUS value a poll saw; any MTC0 forgets them. */
+     int yielded, poll_valid;
+     uint32_t poll_value;
++    unsigned int (*aot)(void);      /* port: the native version of the running microcode (rsp_aot_gen.inc), or 0 */
+ } Rsp;
+ 
+ static Rsp R;
++#if defined(RDP_SHELL_NATIVE) && !defined(PS_RSP_STATS) && !defined(PS_RSP_CROSSCHECK)
++#define RSP_AOT 1
++#define RSP_AOT_AI __attribute__((always_inline)) inline
++static int aot_log_on;
++#else
++#define RSP_AOT_AI
++#endif
+ /* DPC_CLOCK (COP0 register 12): RSP instructions executed by all tasks before the current one. See cop0_read. */
+ static unsigned long long sClockBase;
+ static int sTraceLeft;           /* instructions still to print (KYUJO_RSP_TRACE) */
+@@ -175,7 +183,15 @@ static void cop0_write(int reg, uint32_t v, uint32_t pc, uint32_t word)
+     case 0: R.mem_addr = v; break;
+     case 1: R.dram_addr = v; break;
+     case 2: sp_dma_copy(R.dmem, R.imem, &R.mem_addr, &R.dram_addr, v, 1); break;
+-    case 3: sp_dma_copy(R.dmem, R.imem, &R.mem_addr, &R.dram_addr, v, 0); break;
++    case 3:
++#ifdef RSP_AOT
++        { extern void aot_log_write(uint32_t, uint32_t); if (aot_log_on) aot_log_write(R.dram_addr, v); }
++#endif
++        sp_dma_copy(R.dmem, R.imem, &R.mem_addr, &R.dram_addr, v, 0);
++#ifdef RSP_AOT
++        { extern void aot_log_after(void); if (aot_log_on) aot_log_after(); }
++#endif
++        break;
+     case 4: {
+         uint32_t req;
+         R.status = sp_status_write(R.status, v, &req);
+@@ -228,7 +244,7 @@ static void st32(uint32_t a, uint32_t v) { st16(a, v >> 16); st16(a + 2, v); }
+ /* ---- vector loads and stores (LWC2 / SWC2) -------------------------------------------------------------------------------------- */
+ 
+ /* `e` is the element field (bits 10..7): the first byte of the vector register that the access touches. */
+-static void vload(uint32_t word, uint32_t pc)
++static RSP_AOT_AI void vload(uint32_t word, uint32_t pc)
+ {
+     int base = (word >> 21) & 31, vt = (word >> 16) & 31, op = (word >> 11) & 31, e = (word >> 7) & 15;
+     int32_t off = (int32_t)((word & 0x7F) << 25) >> 25;            /* signed 7-bit, scaled by the access size */
+@@ -280,7 +296,7 @@ static void vload(uint32_t word, uint32_t pc)
+     }
+ }
+ 
+-static void vstore(uint32_t word, uint32_t pc)
++static RSP_AOT_AI void vstore(uint32_t word, uint32_t pc)
+ {
+     int base = (word >> 21) & 31, vt = (word >> 16) & 31, op = (word >> 11) & 31, e = (word >> 7) & 15;
+     int32_t off = (int32_t)((word & 0x7F) << 25) >> 25;
+@@ -666,7 +682,7 @@ PS_AI v4uh quad_addsub(int op, int q, v8uh a, v8uh b)                 /* VADD, V
+     return q_sat16(sum);
+ }
+ 
+-static void vector_op_simd(uint32_t word, uint32_t pc)
++static RSP_AOT_AI void vector_op_simd(uint32_t word, uint32_t pc)
+ {
+     int e = (word >> 21) & 15, vt = (word >> 16) & 31, vs = (word >> 11) & 31, vd = (word >> 6) & 31, op = word & 63;
+     v8uh a = sv_load(vs), b = sv_vt(vt, e), res;
+@@ -792,6 +808,7 @@ void host_rsp_start(unsigned char *dmem, unsigned char *imem, unsigned int pc, u
+     R.irq_req = 0;
+     R.yielded = 0;
+     R.poll_valid = 0;
++    R.aot = 0;
+ }
+ 
+ /* Continues a task that host_rsp_run suspended (host_rsp_get(6) != 0). The CPU may have written SP_STATUS (and DPC_STATUS, the semaphore)
+@@ -873,6 +890,111 @@ unsigned int host_rsp_run(void)
+     return host_rsp_run_inner();
+ #endif
+ }
++
++#ifdef RSP_AOT
++/* ---- port: native microcodes (scripts/rsp_aot) ------------------------------------------------------------------------------------ */
++static unsigned long long aot_stat_tasks, aot_stat_handback, aot_stat_enter;
++static int aot_mode = -1;            /* 0 off, 1 on, 2 verify */
++static int aot_disabled;             /* verify mode: the reference run is the interpreter alone */
++static void aot_lost(uint32_t pc)
++{
++    char msg[120];
++    snprintf(msg, sizeof msg, "RSP native microcode: did not reach BREAK (at IMEM 0x%03X)", (unsigned)pc);
++    host_fatal(msg);
++}
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunused-label"
++#include "rsp_aot_gen.inc"
++#pragma clang diagnostic pop
++static unsigned int (*aot_lookup(uint32_t pc))(void)
++{
++    unsigned i;
++    for (i = 0; i < sizeof aot_progs / sizeof aot_progs[0]; i++) {
++        const struct aot_prog *p = &aot_progs[i];
++        if (pc - p->lo < p->len && memcmp(R.imem + p->lo, p->text, p->len) == 0) {
++            static unsigned char said[8];
++            if (!said[i]) { char m[96]; said[i] = 1; snprintf(m, sizeof m, "RSP: native microcode %s", p->name); host_log(m); }
++            return p->run;
++        }
++    }
++    return 0;
++}
++
++/* verify mode: DRAM writes of one run, with the bytes they replaced */
++struct aot_wr { uint32_t da, len; uint8_t *old, *neu; };
++static struct aot_wr *aot_wl; static unsigned aot_wn, aot_wcap;
++static uint32_t aot_pend_da, aot_pend_len; static int aot_pend;
++void aot_log_write(uint32_t dram_addr, uint32_t lenreg)
++{
++    uint32_t row = ((lenreg & 0xFFF) + 8) & ~7u, rows = ((lenreg >> 12) & 0xFF) + 1, skip = (lenreg >> 20) & 0xFF8;
++    uint32_t da = dram_addr & ~7u, len = rows * (row + skip);
++    aot_pend = 0;
++    if (!host_game_range_ok(da, len)) return;
++    if (aot_wn == aot_wcap) { aot_wcap = aot_wcap ? aot_wcap * 2 : 64; aot_wl = realloc(aot_wl, aot_wcap * sizeof *aot_wl); }
++    aot_wl[aot_wn].da = da; aot_wl[aot_wn].len = len;
++    aot_wl[aot_wn].old = malloc(len); memcpy(aot_wl[aot_wn].old, SP_DRAM_PTR(da), len);
++    aot_wl[aot_wn].neu = 0;
++    aot_pend_da = da; aot_pend_len = len; aot_pend = 1;
++}
++void aot_log_after(void)
++{
++    if (!aot_pend) return;
++    aot_wl[aot_wn].neu = malloc(aot_pend_len); memcpy(aot_wl[aot_wn].neu, SP_DRAM_PTR(aot_pend_da), aot_pend_len);
++    aot_wn++; aot_pend = 0;
++}
++static void aot_log_free(struct aot_wr *l, unsigned n) { unsigned i; for (i = 0; i < n; i++) { free(l[i].old); free(l[i].neu); } free(l); }
++
++static unsigned int aot_enter(unsigned int (*fn)(void))
++{
++    static unsigned long long runs, bad;
++    static uint8_t d0[4096], i0[4096], dA[4096], iA[4096];
++    Rsp S0, RA;
++    unsigned long long c0, cA;
++    unsigned int nA, nB;
++    struct aot_wr *lA; unsigned nwA, k;
++    int diff = 0;
++
++    aot_stat_enter++;
++    if (aot_mode != 2) return fn();
++    S0 = R; c0 = sClockBase; memcpy(d0, R.dmem, 4096); memcpy(i0, R.imem, 4096);
++    aot_wl = 0; aot_wn = aot_wcap = 0; aot_log_on = 1;
++    aot_disabled = 1; R.aot = 0;
++    nA = host_rsp_run_inner();
++    aot_disabled = 0;
++    RA = R; cA = sClockBase; memcpy(dA, R.dmem, 4096); memcpy(iA, R.imem, 4096);
++    lA = aot_wl; nwA = aot_wn;
++    for (k = nwA; k-- > 0;) memcpy(SP_DRAM_PTR(lA[k].da), lA[k].old, lA[k].len);        /* undo the reference run */
++    R = S0; sClockBase = c0; memcpy(R.dmem, d0, 4096); memcpy(R.imem, i0, 4096);
++    aot_wl = 0; aot_wn = aot_wcap = 0;
++    R.aot = fn;
++    nB = fn();
++    aot_log_on = 0;
++    if (nA != nB) diff |= 1;
++    if (memcmp(RA.gpr, R.gpr, sizeof R.gpr) || memcmp(RA.vpr, R.vpr, sizeof R.vpr) || memcmp(RA.acc, R.acc, sizeof R.acc)) diff |= 2;
++    if (RA.vco != R.vco || RA.vcc != R.vcc || RA.vce != R.vce || RA.pc != R.pc || RA.status != R.status || RA.semaphore != R.semaphore ||
++        RA.mem_addr != R.mem_addr || RA.dram_addr != R.dram_addr || RA.irq_req != R.irq_req || RA.yielded != R.yielded ||
++        RA.poll_valid != R.poll_valid || RA.poll_value != R.poll_value || cA != sClockBase) diff |= 4;
++    if (memcmp(dA, R.dmem, 4096) || memcmp(iA, R.imem, 4096)) diff |= 8;
++    if (nwA != aot_wn) diff |= 16;
++    else for (k = 0; k < nwA; k++) if (lA[k].da != aot_wl[k].da || lA[k].len != aot_wl[k].len || memcmp(lA[k].neu, aot_wl[k].neu, lA[k].len)) { diff |= 16; break; }
++    runs++;
++    if (diff) {
++        bad++;
++        if (bad <= 20) fprintf(stderr, "rsp aot VERIFY MISMATCH (mask %d) run %llu: steps %u/%u pc %03X/%03X status %X/%X\n", diff, runs, nA, nB,
++                               (unsigned)RA.pc, (unsigned)R.pc, (unsigned)RA.status, (unsigned)R.status);
++    }
++    if (runs % 1000 == 0) fprintf(stderr, "rsp aot verify: %llu runs, %llu mismatches\n", runs, bad);
++    aot_log_free(lA, nwA); aot_log_free(aot_wl, aot_wn); aot_wl = 0; aot_wn = aot_wcap = 0;
++    return nB;
++}
++static void aot_init(void)
++{
++    const char *e = getenv("KYUJO_RSP_AOT"), *v = getenv("KYUJO_RSP_AOT_VERIFY");
++    aot_mode = (e && e[0] == '0') ? 0 : 1;
++    if (aot_mode && v && v[0] == '1') aot_mode = 2;
++    fprintf(stderr, "rsp aot: %s\n", aot_mode == 0 ? "off" : aot_mode == 2 ? "on, verify" : "on");
++}
++#endif
+ static unsigned int host_rsp_run_inner(void)
+ {
+     const unsigned long long limit = 200ull * 1000 * 1000;     /* a microcode that does not break within this is considered lost */
+@@ -882,6 +1004,13 @@ static unsigned int host_rsp_run_inner(void)
+     int branch_pending = 0;
+ 
+     R.yielded = 0;
++#ifdef RSP_AOT
++    if (aot_mode < 0) aot_init();
++    if (aot_mode && !aot_disabled) {
++        if (!R.aot) R.aot = aot_lookup(R.pc);
++        if (R.aot) return aot_enter(R.aot);
++    }
++#endif
+     for (;;) {
+         uint32_t pc = R.pc;
+         uint32_t w = rsp_fetch(pc);
+@@ -1008,6 +1137,12 @@ static unsigned int host_rsp_run_inner(void)
+         /* Control transfer: a taken branch executes its delay slot and then jumps. */
+         if (branch_pending) {
+             R.pc = delay_target;                                  /* the slot just executed: go to the recorded target */
++#ifdef RSP_AOT
++            if (delay_target == 0x080 && aot_mode && !aot_disabled && !take) {
++                unsigned int (*fn_)(void) = aot_lookup(delay_target);
++                if (fn_) { sClockBase += steps; R.steps = 0; R.aot = fn_; return (unsigned int)steps + aot_enter(fn_); }
++            }
++#endif
+             (void)take;
+             if (take) {
+                 /* a branch inside a delay slot: not used by the microcode; refuse rather than guess */
+diff --git a/games/Kyujo0/src/rsp/rsp_cpu.c b/games/Kyujo0/src/rsp/rsp_cpu.c
+index 0dce0e0..89ae925 100644
+--- a/games/Kyujo0/src/rsp/rsp_cpu.c
++++ b/games/Kyujo0/src/rsp/rsp_cpu.c
+@@ -71,9 +71,17 @@ typedef struct {
+      * it waits for. poll_valid/poll_value remember the last SP_STATUS value a poll saw; any MTC0 forgets them. */
+     int yielded, poll_valid;
+     uint32_t poll_value;
++    unsigned int (*aot)(void);      /* port: the native version of the running microcode (rsp_aot_gen.inc), or 0 */
+ } Rsp;
+ 
+ static Rsp R;
++#if defined(RDP_SHELL_NATIVE) && !defined(PS_RSP_STATS) && !defined(PS_RSP_CROSSCHECK)
++#define RSP_AOT 1
++#define RSP_AOT_AI __attribute__((always_inline)) inline
++static int aot_log_on;
++#else
++#define RSP_AOT_AI
++#endif
+ /* DPC_CLOCK (COP0 register 12): RSP instructions executed by all tasks before the current one. See cop0_read. */
+ static unsigned long long sClockBase;
+ static int sTraceLeft;           /* instructions still to print (KYUJO_RSP_TRACE) */
+@@ -175,7 +183,15 @@ static void cop0_write(int reg, uint32_t v, uint32_t pc, uint32_t word)
+     case 0: R.mem_addr = v; break;
+     case 1: R.dram_addr = v; break;
+     case 2: sp_dma_copy(R.dmem, R.imem, &R.mem_addr, &R.dram_addr, v, 1); break;
+-    case 3: sp_dma_copy(R.dmem, R.imem, &R.mem_addr, &R.dram_addr, v, 0); break;
++    case 3:
++#ifdef RSP_AOT
++        { extern void aot_log_write(uint32_t, uint32_t); if (aot_log_on) aot_log_write(R.dram_addr, v); }
++#endif
++        sp_dma_copy(R.dmem, R.imem, &R.mem_addr, &R.dram_addr, v, 0);
++#ifdef RSP_AOT
++        { extern void aot_log_after(void); if (aot_log_on) aot_log_after(); }
++#endif
++        break;
+     case 4: {
+         uint32_t req;
+         R.status = sp_status_write(R.status, v, &req);
+@@ -228,7 +244,7 @@ static void st32(uint32_t a, uint32_t v) { st16(a, v >> 16); st16(a + 2, v); }
+ /* ---- vector loads and stores (LWC2 / SWC2) -------------------------------------------------------------------------------------- */
+ 
+ /* `e` is the element field (bits 10..7): the first byte of the vector register that the access touches. */
+-static void vload(uint32_t word, uint32_t pc)
++static RSP_AOT_AI void vload(uint32_t word, uint32_t pc)
+ {
+     int base = (word >> 21) & 31, vt = (word >> 16) & 31, op = (word >> 11) & 31, e = (word >> 7) & 15;
+     int32_t off = (int32_t)((word & 0x7F) << 25) >> 25;            /* signed 7-bit, scaled by the access size */
+@@ -280,7 +296,7 @@ static void vload(uint32_t word, uint32_t pc)
+     }
+ }
+ 
+-static void vstore(uint32_t word, uint32_t pc)
++static RSP_AOT_AI void vstore(uint32_t word, uint32_t pc)
+ {
+     int base = (word >> 21) & 31, vt = (word >> 16) & 31, op = (word >> 11) & 31, e = (word >> 7) & 15;
+     int32_t off = (int32_t)((word & 0x7F) << 25) >> 25;
+@@ -666,7 +682,7 @@ PS_AI v4uh quad_addsub(int op, int q, v8uh a, v8uh b)                 /* VADD, V
+     return q_sat16(sum);
+ }
+ 
+-static void vector_op_simd(uint32_t word, uint32_t pc)
++static RSP_AOT_AI void vector_op_simd(uint32_t word, uint32_t pc)
+ {
+     int e = (word >> 21) & 15, vt = (word >> 16) & 31, vs = (word >> 11) & 31, vd = (word >> 6) & 31, op = word & 63;
+     v8uh a = sv_load(vs), b = sv_vt(vt, e), res;
+@@ -792,6 +808,7 @@ void host_rsp_start(unsigned char *dmem, unsigned char *imem, unsigned int pc, u
+     R.irq_req = 0;
+     R.yielded = 0;
+     R.poll_valid = 0;
++    R.aot = 0;
+ }
+ 
+ /* Continues a task that host_rsp_run suspended (host_rsp_get(6) != 0). The CPU may have written SP_STATUS (and DPC_STATUS, the semaphore)
+@@ -915,6 +932,111 @@ unsigned int host_rsp_run(void)
+     return host_rsp_run_inner();
+ #endif
+ }
++
++#ifdef RSP_AOT
++/* ---- port: native microcodes (scripts/rsp_aot) ------------------------------------------------------------------------------------ */
++static unsigned long long aot_stat_tasks, aot_stat_handback, aot_stat_enter;
++static int aot_mode = -1;            /* 0 off, 1 on, 2 verify */
++static int aot_disabled;             /* verify mode: the reference run is the interpreter alone */
++static void aot_lost(uint32_t pc)
++{
++    char msg[120];
++    snprintf(msg, sizeof msg, "RSP native microcode: did not reach BREAK (at IMEM 0x%03X)", (unsigned)pc);
++    host_fatal(msg);
++}
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunused-label"
++#include "rsp_aot_gen.inc"
++#pragma clang diagnostic pop
++static unsigned int (*aot_lookup(uint32_t pc))(void)
++{
++    unsigned i;
++    for (i = 0; i < sizeof aot_progs / sizeof aot_progs[0]; i++) {
++        const struct aot_prog *p = &aot_progs[i];
++        if (pc - p->lo < p->len && memcmp(R.imem + p->lo, p->text, p->len) == 0) {
++            static unsigned char said[8];
++            if (!said[i]) { char m[96]; said[i] = 1; snprintf(m, sizeof m, "RSP: native microcode %s", p->name); host_log(m); }
++            return p->run;
++        }
++    }
++    return 0;
++}
++
++/* verify mode: DRAM writes of one run, with the bytes they replaced */
++struct aot_wr { uint32_t da, len; uint8_t *old, *neu; };
++static struct aot_wr *aot_wl; static unsigned aot_wn, aot_wcap;
++static uint32_t aot_pend_da, aot_pend_len; static int aot_pend;
++void aot_log_write(uint32_t dram_addr, uint32_t lenreg)
++{
++    uint32_t row = ((lenreg & 0xFFF) + 8) & ~7u, rows = ((lenreg >> 12) & 0xFF) + 1, skip = (lenreg >> 20) & 0xFF8;
++    uint32_t da = dram_addr & ~7u, len = rows * (row + skip);
++    aot_pend = 0;
++    if (!host_game_range_ok(da, len)) return;
++    if (aot_wn == aot_wcap) { aot_wcap = aot_wcap ? aot_wcap * 2 : 64; aot_wl = realloc(aot_wl, aot_wcap * sizeof *aot_wl); }
++    aot_wl[aot_wn].da = da; aot_wl[aot_wn].len = len;
++    aot_wl[aot_wn].old = malloc(len); memcpy(aot_wl[aot_wn].old, SP_DRAM_PTR(da), len);
++    aot_wl[aot_wn].neu = 0;
++    aot_pend_da = da; aot_pend_len = len; aot_pend = 1;
++}
++void aot_log_after(void)
++{
++    if (!aot_pend) return;
++    aot_wl[aot_wn].neu = malloc(aot_pend_len); memcpy(aot_wl[aot_wn].neu, SP_DRAM_PTR(aot_pend_da), aot_pend_len);
++    aot_wn++; aot_pend = 0;
++}
++static void aot_log_free(struct aot_wr *l, unsigned n) { unsigned i; for (i = 0; i < n; i++) { free(l[i].old); free(l[i].neu); } free(l); }
++
++static unsigned int aot_enter(unsigned int (*fn)(void))
++{
++    static unsigned long long runs, bad;
++    static uint8_t d0[4096], i0[4096], dA[4096], iA[4096];
++    Rsp S0, RA;
++    unsigned long long c0, cA;
++    unsigned int nA, nB;
++    struct aot_wr *lA; unsigned nwA, k;
++    int diff = 0;
++
++    aot_stat_enter++;
++    if (aot_mode != 2) return fn();
++    S0 = R; c0 = sClockBase; memcpy(d0, R.dmem, 4096); memcpy(i0, R.imem, 4096);
++    aot_wl = 0; aot_wn = aot_wcap = 0; aot_log_on = 1;
++    aot_disabled = 1; R.aot = 0;
++    nA = host_rsp_run_inner();
++    aot_disabled = 0;
++    RA = R; cA = sClockBase; memcpy(dA, R.dmem, 4096); memcpy(iA, R.imem, 4096);
++    lA = aot_wl; nwA = aot_wn;
++    for (k = nwA; k-- > 0;) memcpy(SP_DRAM_PTR(lA[k].da), lA[k].old, lA[k].len);        /* undo the reference run */
++    R = S0; sClockBase = c0; memcpy(R.dmem, d0, 4096); memcpy(R.imem, i0, 4096);
++    aot_wl = 0; aot_wn = aot_wcap = 0;
++    R.aot = fn;
++    nB = fn();
++    aot_log_on = 0;
++    if (nA != nB) diff |= 1;
++    if (memcmp(RA.gpr, R.gpr, sizeof R.gpr) || memcmp(RA.vpr, R.vpr, sizeof R.vpr) || memcmp(RA.acc, R.acc, sizeof R.acc)) diff |= 2;
++    if (RA.vco != R.vco || RA.vcc != R.vcc || RA.vce != R.vce || RA.pc != R.pc || RA.status != R.status || RA.semaphore != R.semaphore ||
++        RA.mem_addr != R.mem_addr || RA.dram_addr != R.dram_addr || RA.irq_req != R.irq_req || RA.yielded != R.yielded ||
++        RA.poll_valid != R.poll_valid || RA.poll_value != R.poll_value || cA != sClockBase) diff |= 4;
++    if (memcmp(dA, R.dmem, 4096) || memcmp(iA, R.imem, 4096)) diff |= 8;
++    if (nwA != aot_wn) diff |= 16;
++    else for (k = 0; k < nwA; k++) if (lA[k].da != aot_wl[k].da || lA[k].len != aot_wl[k].len || memcmp(lA[k].neu, aot_wl[k].neu, lA[k].len)) { diff |= 16; break; }
++    runs++;
++    if (diff) {
++        bad++;
++        if (bad <= 20) fprintf(stderr, "rsp aot VERIFY MISMATCH (mask %d) run %llu: steps %u/%u pc %03X/%03X status %X/%X\n", diff, runs, nA, nB,
++                               (unsigned)RA.pc, (unsigned)R.pc, (unsigned)RA.status, (unsigned)R.status);
++    }
++    if (runs % 1000 == 0) fprintf(stderr, "rsp aot verify: %llu runs, %llu mismatches\n", runs, bad);
++    aot_log_free(lA, nwA); aot_log_free(aot_wl, aot_wn); aot_wl = 0; aot_wn = aot_wcap = 0;
++    return nB;
++}
++static void aot_init(void)
++{
++    const char *e = getenv("KYUJO_RSP_AOT"), *v = getenv("KYUJO_RSP_AOT_VERIFY");
++    aot_mode = (e && e[0] == '0') ? 0 : 1;
++    if (aot_mode && v && v[0] == '1') aot_mode = 2;
++    fprintf(stderr, "rsp aot: %s\n", aot_mode == 0 ? "off" : aot_mode == 2 ? "on, verify" : "on");
++}
++#endif
+ static unsigned int host_rsp_run_inner(void)
+ {
+     const unsigned long long limit = 200ull * 1000 * 1000;     /* a microcode that does not break within this is considered lost */
+@@ -924,6 +1046,13 @@ static unsigned int host_rsp_run_inner(void)
+     int branch_pending = 0;
+ 
+     R.yielded = 0;
++#ifdef RSP_AOT
++    if (aot_mode < 0) aot_init();
++    if (aot_mode && !aot_disabled) {
++        if (!R.aot) R.aot = aot_lookup(R.pc);
++        if (R.aot) return aot_enter(R.aot);
++    }
++#endif
+     for (;;) {
+         uint32_t pc = R.pc;
+         uint32_t w = rsp_fetch(pc);
+@@ -1059,6 +1188,12 @@ static unsigned int host_rsp_run_inner(void)
+         /* Control transfer: a taken branch executes its delay slot and then jumps. */
+         if (branch_pending) {
+             R.pc = delay_target;                                  /* the slot just executed: go to the recorded target */
++#ifdef RSP_AOT
++            if (delay_target == 0x080 && aot_mode && !aot_disabled && !take) {
++                unsigned int (*fn_)(void) = aot_lookup(delay_target);
++                if (fn_) { sClockBase += steps; R.steps = 0; R.aot = fn_; return (unsigned int)steps + aot_enter(fn_); }
++            }
++#endif
+             (void)take;
+             if (take) {
+                 /* a branch inside a delay slot: not used by the microcode; refuse rather than guess */
